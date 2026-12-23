@@ -117,4 +117,55 @@ Run two agents with different strategies in the same session.
 
 Trace every LLM call and agent step with an observability tool recording inputs, outputs, latency, and token counts. 
 
- 
+
+### Approach
+ The approach I'd take: a browser-driven agent that reads the rendered page the way a person does, with a LangGraph loop that handles one item at a time under a deadline. I'd skip any reverse-engineered API. The doc says the page is built so the participant has to read it like a person, and it limits the scope to the participant interface.
+
+1. Browser layer (Playwright for Python)
+
+Join with the code, then wait for the page to show an item. Use element waits, not fixed sleeps.
+Read each item into a structured record: question text, type (multiple choice or text input), option labels with their clickable elements, and the remaining time if the timer is visible.
+Detect a new item by a fingerprint of its question text and index. Don't rely on the timer alone.
+Submit by clicking the option or filling the input and pressing the submit control. Confirm the submission registered before logging it.
+
+2. Agent graph (LangGraph)
+
+observe → classify → retrieve (docs mode only) → answer (Groq) → guard → submit → log → wait_next
+observe: Snapshot the item and start a clock for its deadline.
+answer: Ask Groq for structured output: choice_index or text, confidence (high/medium/low), and cited_ids in docs mode. Set a timeout tighter than the remaining time so a slow reply can't block submission.
+guard: Check that the chosen option exists, the text is non-empty, and the confidence clears your threshold. In docs mode, abstain if retrieval finds nothing relevant. Route failed or abstained items to a fallback path so the run keeps going.
+submit: Act on the browser, then verify.
+log: Write one JSONL record per item, tagged with the model name.
+wait_next: Poll for the next item or the session end.
+
+Conditional edges handle the failure cases the doc lists: bad JSON or an invalid option retries once, and a timeout or 429 from Groq goes to the fallback. Keep the item text inside clearly marked data delimiters in the prompt, tell the model to ignore instructions in it, and don't give the LLM any tools.
+
+3. Groq specifics
+
+Use langchain-groq with a small, fast model for the answer step, and check Groq's current model list and free-tier rate limits before you commit. I can't confirm those live.
+Keep prompts short. Latency matters more than model size against a timer.
+Handle 429s with backoff inside the answer node, and budget for them since the free tier throttles.
+Groq's chat API is what you need. Check whether you need a separate embeddings provider for docs mode before you start that part.
+
+4. Speed
+
+Keep one browser session open the whole run and reuse the page.
+Start the LLM call as soon as the item is read, before any other browser work.
+Use text locators, not screenshots, for everything except the bonus image items.
+
+5. Docs mode (later)
+
+Build the source documents first, then chunk, embed, and index them locally (Chroma or FAISS).
+Run the comparison on the same items for each chunking and top-k setting, recording accuracy, retrieval time, and tokens sent.
+Set the abstain threshold from the retrieval score plus the LLM's confidence, and report the threshold in the README.
+
+Build order
+
+Join and read one item of each type.
+Submit one answer end to end.
+Loop over items and detect the next one.
+Add the guard, fallback, and logging.
+Add docs mode and the retrieval comparison.
+Bonus items.
+
+One thing to resolve before you design the fallback: in docs mode the doc says the bot should not answer when the source lacks the answer, but it also says the agent must respond to every item. I'd treat an abstention as a deliberate, logged response and state that choice in the README. You'll also need to decide what general mode sends when the LLM is unsure: a guess, or a skip.
